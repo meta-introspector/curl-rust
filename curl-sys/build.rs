@@ -3,7 +3,53 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[derive(Debug, Clone)]
+struct NixPaths {
+    glibc_dev: String,
+    gcc_path: String,
+    gcc_cpp_include: String,
+    openssl_include: String, // Path to OpenSSL development headers
+}
+
+impl NixPaths {
+    fn default_nix_paths() -> Self {
+        println!("cargo:warning=Using hardcoded default Nix paths.");
+        NixPaths {
+            glibc_dev: "/nix/store/gi4cz4ir3zlwhf1azqfgxqdnczfrwsr7-glibc-2.40-66-dev".to_string(),
+            gcc_path: "/nix/store/82kmz7r96navanrc2fgckh2bamiqrgsw-gcc-14.3.0".to_string(),
+            gcc_cpp_include: "/nix/store/82kmz7r96navanrc2fgckh2bamiqrgsw-gcc-14.3.0/include/c++/14.3.0".to_string(),
+            // Example: nix eval --raw --impure --expr 'pkgs.openssl.dev'
+	    //            openssl_include: "/nix/store/1wlim06dj06j79nlip9y4k348kck9cy6-openssl-1.1.1w-dev/include".to_string(),
+	    openssl_include: "/nix/store/ydrckgnllgg8nmhdwni81h7xhcpnrlhd-openssl-3.6.0-dev/include".to_string(),
+        }
+    }
+}
+
 fn main() {
+    // Aggressively unset potentially interfering environment variables
+    env::remove_var("CXX");
+    env::remove_var("CXXFLAGS");
+    env::remove_var("CPATH");
+    env::remove_var("C_INCLUDE_PATH");
+    env::remove_var("CPLUS_INCLUDE_PATH");
+    env::remove_var("CC"); // Unset CC as well, will set it explicitly later for cc::Build
+    env::remove_var("CFLAGS");
+    env::remove_var("LIBRARY_PATH");
+    env::remove_var("LD_LIBRARY_PATH");
+    env::remove_var("PROTOC");
+    env::remove_var("PROTOC_INCLUDE");
+    env::remove_var("BINDGEN_EXTRA_CLANG_ARGS");
+    env::remove_var("LLVM_CONFIG");
+    env::remove_var("LLVM_CONFIG_PATH");
+    env::remove_var("LIBCLANG_PATH");
+    env::remove_var("LIBCLANG_FLAGS");
+    env::remove_var("NIX_GLIBC_DEV");
+    env::remove_var("NIX_GCC_PATH");
+    env::remove_var("NIX_GCC_REAL_PATH");
+    env::remove_var("PKG_CONFIG_PATH");
+
+    let nix_paths = NixPaths::default_nix_paths();
+
     println!("cargo:rerun-if-changed=curl");
     println!(
         "cargo:rustc-check-cfg=cfg(\
@@ -102,6 +148,18 @@ fn main() {
     .unwrap();
 
     let mut cfg = cc::Build::new();
+
+    // Explicitly set the C compiler
+    cfg.compiler(&format!("{}/bin/gcc", nix_paths.gcc_path));
+    // Explicitly set the CXX environment variable for C++ compilation (cc::Build will use it)
+    env::set_var("CXX", &format!("{}/bin/g++", nix_paths.gcc_path));
+
+    // Explicitly add include paths
+    cfg.flag(&format!("-isystem{}/include", nix_paths.glibc_dev)); // Glibc C headers
+    cfg.include(&nix_paths.gcc_cpp_include); // GCC C++ headers
+    cfg.include(&nix_paths.openssl_include); // OpenSSL headers
+    cfg.flag("-include").flag("stdint.h"); // Force-include stdint.h
+
     cfg.out_dir(&build)
         .include("curl/lib")
         .include("curl/include")
@@ -121,6 +179,8 @@ fn main() {
         .define("ENABLE_IPV6", None)
         .define("HAVE_SOCKADDR_IN6_SIN6_SCOPE_ID", None)
         .define("HAVE_ASSERT_H", None)
+	.define("HAVE_STDINT_H", None)
+	.define("USE_OPENSSL", None) // Define USE_OPENSSL
         .define("CURL_OS", "\"unknown\"") // TODO
         .define("HAVE_ZLIB_H", None)
         .define("HAVE_LONGLONG", None)
