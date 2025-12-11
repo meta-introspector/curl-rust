@@ -2,6 +2,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use rust_nix_bootstrap::{NixPathsProvider, HardcodedNixPaths};
 
 #[derive(Debug, Clone)]
 struct NixPaths {
@@ -9,18 +10,61 @@ struct NixPaths {
     gcc_path: String,
     gcc_cpp_include: String,
     openssl_include: String, // Path to OpenSSL development headers
+    openssl_lib: String,    // Path to OpenSSL library
+}
+
+// Helper function to get Nix path from environment variable or hardcoded fallback
+fn get_nix_path_from_env(env_var: &str, hardcoded_path_from_provider: &'static str) -> String {
+    let env_val = env::var(env_var);
+
+    match env_val {
+        Ok(path_from_env) => {
+            // Compare with hardcoded path if available
+            if path_from_env != hardcoded_path_from_provider {
+                println!(
+                    "cargo:warning=Nix path mismatch for {}: Environment provided '{}', hardcoded is '{}'.",
+                    env_var, path_from_env, hardcoded_path_from_provider
+                );
+                println!("cargo:warning=Using path from environment variable: {}", path_from_env);
+            } else {
+                println!("cargo:warning=Nix path for {} matches hardcoded: {}", env_var, path_from_env);
+            }
+            path_from_env
+        }
+        Err(_) => {
+            println!(
+                "cargo:warning=Environment variable {} not set. Using hardcoded fallback path from provider: {}",
+                env_var, hardcoded_path_from_provider
+            );
+            hardcoded_path_from_provider.to_string()
+        }
+    }
 }
 
 impl NixPaths {
     fn default_nix_paths() -> Self {
-        println!("cargo:warning=Using hardcoded default Nix paths.");
+        let hardcoded_provider = HardcodedNixPaths;
         NixPaths {
-            glibc_dev: "/nix/store/gi4cz4ir3zlwhf1azqfgxqdnczfrwsr7-glibc-2.40-66-dev".to_string(),
-            gcc_path: "/nix/store/82kmz7r96navanrc2fgckh2bamiqrgsw-gcc-14.3.0".to_string(),
-            gcc_cpp_include: "/nix/store/82kmz7r96navanrc2fgckh2bamiqrgsw-gcc-14.3.0/include/c++/14.3.0".to_string(),
-            // Example: nix eval --raw --impure --expr 'pkgs.openssl.dev'
-	    //            openssl_include: "/nix/store/1wlim06dj06j79nlip9y4k348kck9cy6-openssl-1.1.1w-dev/include".to_string(),
-	    openssl_include: "/nix/store/ydrckgnllgg8nmhdwni81h7xhcpnrlhd-openssl-3.6.0-dev/include".to_string(),
+            glibc_dev: get_nix_path_from_env(
+                "NIX_GLIBC_DEV",
+                hardcoded_provider.glibc_dev(),
+            ),
+            gcc_path: get_nix_path_from_env(
+                "NIX_GCC_PATH",
+                hardcoded_provider.gcc_path(),
+            ),
+            gcc_cpp_include: get_nix_path_from_env(
+                "NIX_GCC_CPP_INCLUDE",
+                hardcoded_provider.gcc_cpp_include(),
+            ),
+            openssl_include: get_nix_path_from_env(
+                "NIX_OPENSSL_INCLUDE",
+                hardcoded_provider.openssl_include(),
+            ),
+            openssl_lib: get_nix_path_from_env(
+                "NIX_OPENSSL_LIB",
+                hardcoded_provider.openssl_lib(),
+            ),
         }
     }
 }
@@ -187,6 +231,8 @@ fn main() {
         .define("HAVE_LIBZ", None)
         .define("HAVE_BOOL_T", None)
         .define("HAVE_STDBOOL_H", None)
+        .file("curl/lib/curl_share.c")
+        .file("curl/lib/ratelimit.c")
         .file("curl/lib/altsvc.c")
         .file("curl/lib/asyn-base.c")
         .file("curl/lib/asyn-thrdd.c")
@@ -358,6 +404,7 @@ fn main() {
             .include(env::var_os("DEP_RUSTLS_FFI_INCLUDE").unwrap());
     } else if cfg!(feature = "windows-static-ssl") {
         if windows {
+	    println!("cargo:warning=SSLBRANCH2");
             cfg.define("USE_OPENSSL", None)
                 .file("curl/lib/vtls/openssl.c");
             // We need both openssl and zlib
@@ -392,13 +439,42 @@ fn main() {
                 .file("curl/lib/vtls/schannel_verify.c")
                 .file("curl/lib/vtls/x509asn1.c");
         } else {
+	    println!("cargo:warning=SSLBRANCH1v2");
+
             cfg.define("USE_OPENSSL", None)
                 .file("curl/lib/vtls/openssl.c");
 
             println!("cargo:rustc-cfg=link_openssl");
-            if let Some(path) = env::var_os("DEP_OPENSSL_INCLUDE") {
-                cfg.include(path);
+            // Explicitly use nix_paths for OpenSSL include
+            cfg.include(&nix_paths.openssl_include);
+
+//	    cfg.flag("--verbose");
+	    
+            // Explicitly tell cc::Build to link against OpenSSL libraries
+            if !nix_paths.openssl_lib.is_empty() {
+		println!("cargo:warning=SSLBRANCH1v2b");
+                cfg.flag(&format!("-L{}", "/nix/store/61i74yjkj9p1qphfl7018ja4sdwkipx0-openssl-3.6.0/lib"));
             }
+            cfg.flag(&format!("-L{}", nix_paths.openssl_lib));
+            cfg.flag("-lssl");
+            cfg.flag("-lcrypto");
+        
+            // cfg.define("USE_OPENSSL", None)
+            //     .file("curl/lib/vtls/openssl.c");
+
+            // println!("cargo:rustc-cfg=link_openssl");
+            // // Explicitly use nix_paths for OpenSSL include
+            // cfg.include(&nix_paths.openssl_include);
+
+            // // Explicitly tell Cargo to link against OpenSSL libraries
+            // if !nix_paths.openssl_lib.is_empty() {
+	    println!("cargo:rustc-link-search=native=/nix/store/61i74yjkj9p1qphfl7018ja4sdwkipx0-openssl-3.6.0/lib");
+	    println!("cargo:rustc-link-lib=ssl");
+	    println!("cargo:rustc-link-lib=crypto");
+
+            // }
+            // println!("cargo:rustc-link-lib=ssl");
+            // println!("cargo:rustc-link-lib=crypto");
         }
     }
 
